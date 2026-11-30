@@ -1,0 +1,11 @@
+{
+  "name": "quantum-micro-collector",
+  "version": "1.0.0",
+  "description": "Collector-only: saves one row per second per coin of public Binance futures order-book, trade, liquidation and open-interest data. No keys, no orders.",
+  "private": true,
+  "type": "module",
+  "main": "src/index.mjs",
+  "engines": { "node": ">=22" },
+  "scripts": { "start": "node src/index.mjs", "check": "node scripts/check.mjs", "test": "node test/test.mjs" },
+  "dependencies": {}
+}
