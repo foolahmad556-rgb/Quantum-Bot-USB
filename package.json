@@ -47,7 +47,8 @@
   },
   "overrides": {
     "react-is": "^19.0.1",
-    "esbuild": "$esbuild"
+    "esbuild": "$esbuild",
+    "tar": "^8.0.2"
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",
