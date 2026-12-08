@@ -1,7 +1,11 @@
-import sqlite3 from 'sqlite3';
 import fs from 'node:fs';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import initSqlJs from 'sql.js';
 import { hashPassword } from '../lib/jwt-auth';
+
+const nodeRequire = createRequire(path.join(process.cwd(), '__quantum_require__.js'));
 
 export interface AuthUser { id: string; email: string; password_hash: string; created_at: number }
 
@@ -26,17 +30,26 @@ export class AuthStore {
   async initialize(legacyPath: string, allowed: (email: string) => boolean): Promise<void> {
     await this.count(); // Never fall back to an empty, temporary local database.
     if (fs.existsSync(legacyPath)) {
-      const db = await new Promise<sqlite3.Database>((resolve, reject) => {
-        const handle = new sqlite3.Database(legacyPath, sqlite3.OPEN_READONLY, err => err ? reject(err) : resolve(handle));
+      // Legacy migration is read-only. sql.js keeps this path portable on
+      // Botkeep and avoids compiling a platform-specific addon at startup.
+      const SQL = await initSqlJs({
+        locateFile: fileName => path.join(path.dirname(nodeRequire.resolve('sql.js')), fileName),
       });
+      const db = new SQL.Database(fs.readFileSync(legacyPath));
       try {
-        const users = await new Promise<AuthUser[]>((resolve, reject) => db.all('SELECT id,email,password_hash,created_at FROM users', (err, rows) => err ? reject(err) : resolve(rows as AuthUser[])));
+        const result = db.exec('SELECT id,email,password_hash,created_at FROM users');
+        const users: AuthUser[] = result.length === 0 ? [] : result[0].values.map(row => ({
+          id: String(row[0]),
+          email: String(row[1]),
+          password_hash: String(row[2]),
+          created_at: Number(row[3]),
+        }));
         for (const user of users) {
           const email = user.email.trim().toLowerCase();
           // Existing D1 passwords always win, including after a password change.
           if (!await this.find(email)) await this.create({ ...user, email });
         }
-      } finally { await new Promise<void>((resolve, reject) => db.close(err => err ? reject(err) : resolve())); }
+      } finally { db.close(); }
     }
     if (await this.count() === 0) {
       const email = (process.env.USER_EMAIL || '').trim().toLowerCase();

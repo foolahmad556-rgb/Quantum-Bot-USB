@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import sqlite3 from 'sqlite3';
+import { createRequire } from 'node:module';
+import initSqlJs from 'sql.js';
 import worker from '../../api/d1-worker.js';
 import { sqliteD1 } from '../testing/sqliteD1';
 import { AuthStore } from '../storage/AuthStore';
 import { hashPassword, comparePassword } from '../lib/jwt-auth';
+
+const nodeRequire = createRequire(path.join(process.cwd(), '__quantum_require__.js'));
+
 const DB = await sqliteD1(), secret = 'test-private-worker-key';
 const server = http.createServer(async (req, res) => {
   const chunks = []; for await (const chunk of req) chunks.push(chunk);
@@ -37,12 +41,14 @@ try {
   assert.equal((await fetch(url+'/d1/auth/health')).status, 401);
   await assert.rejects(new AuthStore(url, 'wrong').initialize(legacy, allowed));
   // Migrate a populated legacy DB without overwriting the existing remote account.
-  const db = new sqlite3.Database(legacy), hash = await hashPassword('legacy-password-123');
-  await new Promise<void>((resolve, reject) => db.exec('CREATE TABLE users(id TEXT,email TEXT,password_hash TEXT,created_at INTEGER)', e=>e?reject(e):resolve()));
+  const SQL = await initSqlJs({ locateFile: fileName => path.join(path.dirname(nodeRequire.resolve('sql.js')), fileName) });
+  const db = new SQL.Database(), hash = await hashPassword('legacy-password-123');
+  db.run('CREATE TABLE users(id TEXT,email TEXT,password_hash TEXT,created_at INTEGER)');
   for (const email of ['Owner@Example.invalid', 'legacy@example.invalid']) {
-    await new Promise<void>((resolve, reject) => db.run('INSERT INTO users VALUES(?,?,?,?)',[email,email,hash,1],e=>e?reject(e):resolve()));
+    db.run('INSERT INTO users VALUES(?,?,?,?)', [email, email, hash, 1]);
   }
-  await new Promise<void>(resolve=>db.close(()=>resolve()));
+  await writeFile(legacy, Buffer.from(db.export()));
+  db.close();
   await store.initialize(legacy, allowed);
   assert.deepEqual(await store.find('owner@example.invalid'), first);
   assert.equal((await store.find('legacy@example.invalid'))?.password_hash, hash);
