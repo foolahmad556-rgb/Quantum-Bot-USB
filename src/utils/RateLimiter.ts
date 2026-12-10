@@ -30,6 +30,11 @@ export interface BinanceQuarantineStatus {
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
+function boundedEnvNumber(name: string, fallback: number, min: number, max: number): number {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+}
+
 /** Serializes reservations and request execution so concurrent callers cannot overshoot the IP budget. */
 export class BinanceRestGate {
   private tail: Promise<unknown> = Promise.resolve();
@@ -54,9 +59,12 @@ export class RateLimiter {
   private readonly gate = new BinanceRestGate();
   private serverUsedWeight = 0;
   private serverUsedAt = 0;
-  private readonly safeWeightLimit = 1500;
+  private readonly safeWeightLimit = boundedEnvNumber('BINANCE_SAFE_WEIGHT_LIMIT', 1200, 500, 2300);
+  private readonly softWeightThreshold = Math.floor(this.safeWeightLimit * 0.8);
+  private readonly softCooldownMs = boundedEnvNumber('BINANCE_SOFT_COOLDOWN_MS', 3000, 250, 30_000);
   private blockedUntil = 0;
   private blockedReason: '429' | '418' | null = null;
+  private softCooldownUntil = 0;
   private lastOrderCount = 0;
 
   constructor() {
@@ -65,7 +73,7 @@ export class RateLimiter {
     this.configs.set('/fapi/v2/account', { maxRequests: 2400, windowMs: 60_000, weight: 20 });
     this.configs.set('/fapi/v1/positionRisk', { maxRequests: 2400, windowMs: 60_000, weight: 10 });
     this.configs.set('/fapi/v2/positionRisk', { maxRequests: 2400, windowMs: 60_000, weight: 10 });
-    console.log(`🚦 RateLimiter initialized (safe IP weight budget: ${this.safeWeightLimit}/2400 per minute)`);
+    console.log(`🚦 RateLimiter initialized (safe IP weight budget: ${this.safeWeightLimit}/2400 per minute; soft threshold: ${this.softWeightThreshold})`);
   }
 
   private endpointConfig(endpoint: string): RateLimitConfig {
@@ -93,9 +101,15 @@ export class RateLimiter {
     const endpointUsed = endpointSamples.reduce((sum, sample) => sum + sample.weight, 0);
     const observed = this.observedWeight(now);
     const local = this.localWeight(now);
+    // Binance's x-mbx-used-weight-1m already includes this process's calls.
+    // Use the larger signal rather than adding both and double-counting them.
+    const trackedWeight = Math.max(observed, local);
 
     let wait = Math.max(0, this.blockedUntil - now);
-    if (observed + local + weight > this.safeWeightLimit) {
+    if (trackedWeight >= this.softWeightThreshold) {
+      wait = Math.max(wait, this.softCooldownUntil - now);
+    }
+    if (trackedWeight + weight > this.safeWeightLimit) {
       const oldest = this.clean('__global_weight__', now)[0];
       wait = Math.max(wait, oldest ? oldest.at + 60_000 - now + 100 : 1_000);
     }
@@ -199,8 +213,12 @@ export class RateLimiter {
     if (!Number.isFinite(usedWeight) || usedWeight < 0) return;
     this.serverUsedWeight = usedWeight;
     this.serverUsedAt = Date.now();
+    if (usedWeight >= this.softWeightThreshold) {
+      this.softCooldownUntil = Math.max(this.softCooldownUntil, Date.now() + this.softCooldownMs);
+      console.warn(`⚠️ Binance IP weight high: ${usedWeight}/${this.safeWeightLimit}; cooldown ${this.softCooldownMs}ms`);
+    }
     if (usedWeight >= this.safeWeightLimit) {
-      console.warn(`⚠️ Binance IP weight near safety ceiling: ${usedWeight}/${this.safeWeightLimit}`);
+      console.warn(`🛑 Binance IP weight exceeded safe ceiling: ${usedWeight}/${this.safeWeightLimit}`);
     }
   }
 
