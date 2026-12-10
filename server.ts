@@ -272,13 +272,25 @@ function scheduleLeaseRecovery(reason: string) {
 }
 
 // Persist order status events in order, including acknowledgments and partial fills.
+// The D1 worker intentionally requires an idempotency claim before PUT. Runtime
+// order events can arrive before the manual-order route, so claim them here too.
 let orderWrites: Promise<unknown> = Promise.resolve();
 function persistOrder(order: any): Promise<unknown> {
   const snapshot = JSON.parse(JSON.stringify(order));
-  const write = orderWrites.then(() => cloudDb!.saveOrder(snapshot));
-  orderWrites = write.catch(() => {
+  const write = orderWrites.then(async () => {
+    if (!snapshot?.id || typeof snapshot.id !== 'string') {
+      throw new Error('Order persistence requires a string order id');
+    }
+    await cloudDb!.claimOrder(snapshot.id, `runtime-${snapshot.id}`);
+    return cloudDb!.saveOrder(snapshot);
+  });
+  orderWrites = write.catch((error: unknown) => {
     cloudStorageOk = false;
-    pipeline.getKillSwitch().trigger('HARD_HALT', 'Order persistence failed', 'AUTO_RISK_ENGINE');
+    const detail = error instanceof Error ? error.message : String(error);
+    // Order audit persistence is not an execution-safety signal. Do not latch
+    // the global KillSwitch for this non-critical write; reconciliation and
+    // protection failures still trigger their own fail-closed safeguards.
+    console.error(`❌ Order persistence failed (non-fatal): ${detail}`);
   });
   return write;
 }

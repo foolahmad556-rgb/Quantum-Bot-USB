@@ -1,7 +1,10 @@
 import { DatabaseService, TradeRecord, TradeFillRecord, SignalRecord, BalanceSnapshot, PriceRecord } from './DatabaseService.ts';
 
 export class D1ApiError extends Error {
-  constructor(public readonly status: number) { super(`D1 API ${status}`); }
+  constructor(public readonly status: number, detail = '') {
+    super(`D1 API ${status}${detail ? `: ${detail}` : ''}`);
+  }
+
 }
 
 /** Remote D1-backed storage through Cloudflare Worker HTTP API. */
@@ -20,7 +23,12 @@ export class D1DatabaseService extends DatabaseService {
     if (this.secret) headers.set('Authorization', `Bearer ${this.secret}`);
     const r = await fetch(`${this.base}${path}`, { ...init, headers, signal: AbortSignal.timeout(5000) });
     const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new D1ApiError(r.status);
+    if (!r.ok) {
+      const detail = body && typeof body === 'object' && 'error' in body
+        ? String((body as { error?: unknown }).error)
+        : '';
+      throw new D1ApiError(r.status, detail);
+    }
     return body as T;
   }
   async ping() { return this.call<{ ok: boolean }>('/d1/health'); }
