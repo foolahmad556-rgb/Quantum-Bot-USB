@@ -117,6 +117,26 @@ export class HybridReconciliationManager {
     console.warn(`🛑 [REST] HTTP ${status}; reconciliation REST quarantine active for ${wait}ms`);
   }
 
+  private async readSafeErrorBody(response: Response): Promise<string> {
+    const body = await response.text();
+    return body
+      .replace(/(signature|api[-_]?key|secret|authorization|token)(["'\s:=]+)[^,\s"'}]+/gi, '$1$2[REDACTED]')
+      .replace(/signature=[^&\s]+/gi, 'signature=[REDACTED]')
+      .slice(0, 20_000);
+  }
+
+  private async logRestError(endpoint: string, response: Response): Promise<void> {
+    const body = await this.readSafeErrorBody(response);
+    console.error(JSON.stringify({
+      type: 'BINANCE_REST_ERROR',
+      endpoint,
+      status: response.status,
+      body,
+      baseUrl: this.baseUrl,
+      timestamp: Date.now(),
+    }));
+  }
+
   private async restFallback(): Promise<ReconciliationSnapshot> {
     if (this.isRestQuarantined()) return this.requireCachedSnapshot();
     this.lastRestAttempt = Date.now();
@@ -142,6 +162,10 @@ export class HybridReconciliationManager {
         this.failureCount++;
         return this.requireCachedSnapshot();
       }
+      if (!accountRes.ok) {
+        await this.logRestError('/fapi/v2/account', accountRes);
+        throw new Error(`API error: Account ${accountRes.status}; positionRisk request skipped`);
+      }
       const positionsRes = await binanceRateLimiter.fetch(
         `${this.baseUrl}/fapi/v2/positionRisk?${query}`,
         { headers },
@@ -161,8 +185,9 @@ export class HybridReconciliationManager {
         this.failureCount++;
         return this.requireCachedSnapshot();
       }
-      if (!accountRes.ok || !positionsRes.ok) {
-        throw new Error(`API error: Account ${accountRes.status}, Positions ${positionsRes.status}`);
+      if (!positionsRes.ok) {
+        await this.logRestError('/fapi/v2/positionRisk', positionsRes);
+        throw new Error(`API error: Positions ${positionsRes.status}`);
       }
 
       const accountData = await accountRes.json();

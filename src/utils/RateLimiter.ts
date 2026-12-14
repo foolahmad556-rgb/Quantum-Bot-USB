@@ -62,9 +62,11 @@ export class RateLimiter {
   private readonly safeWeightLimit = boundedEnvNumber('BINANCE_SAFE_WEIGHT_LIMIT', 1200, 500, 2300);
   private readonly softWeightThreshold = Math.floor(this.safeWeightLimit * 0.8);
   private readonly softCooldownMs = boundedEnvNumber('BINANCE_SOFT_COOLDOWN_MS', 3000, 250, 30_000);
+  private readonly emergencyReserve = Math.min(100, Math.floor(this.safeWeightLimit * 0.1));
   private blockedUntil = 0;
   private blockedReason: '429' | '418' | null = null;
   private softCooldownUntil = 0;
+  private emergencyUntil = 0;
   private lastOrderCount = 0;
 
   constructor() {
@@ -95,7 +97,12 @@ export class RateLimiter {
     return now - this.serverUsedAt < 60_000 ? this.serverUsedWeight : 0;
   }
 
-  private nextWait(endpoint: string, weight: number, now = Date.now()): number {
+  private nextWait(
+    endpoint: string,
+    weight: number,
+    priority: BinanceRequestPriority = 'maintenance',
+    now = Date.now(),
+  ): number {
     const config = this.endpointConfig(endpoint);
     const endpointSamples = this.clean(endpoint, now);
     const endpointUsed = endpointSamples.reduce((sum, sample) => sum + sample.weight, 0);
@@ -106,10 +113,13 @@ export class RateLimiter {
     const trackedWeight = Math.max(observed, local);
 
     let wait = Math.max(0, this.blockedUntil - now);
-    if (trackedWeight >= this.softWeightThreshold) {
+    if (this.emergencyUntil > now && priority !== 'exit') {
+      wait = Math.max(wait, this.emergencyUntil - now);
+    }
+    if (trackedWeight >= this.softWeightThreshold && priority !== 'exit') {
       wait = Math.max(wait, this.softCooldownUntil - now);
     }
-    if (trackedWeight + weight > this.safeWeightLimit) {
+    if (priority !== 'exit' && trackedWeight + weight > this.safeWeightLimit - this.emergencyReserve) {
       const oldest = this.clean('__global_weight__', now)[0];
       wait = Math.max(wait, oldest ? oldest.at + 60_000 - now + 100 : 1_000);
     }
@@ -129,9 +139,13 @@ export class RateLimiter {
     this.requestLog.set('__global_weight__', globalSamples);
   }
 
-  private async reserveInternal(endpoint: string, weight: number): Promise<boolean> {
+  private async reserveInternal(
+    endpoint: string,
+    weight: number,
+    priority: BinanceRequestPriority = 'maintenance',
+  ): Promise<boolean> {
     for (;;) {
-      const wait = this.nextWait(endpoint, weight);
+      const wait = this.nextWait(endpoint, weight, priority);
       if (wait > 0) {
         await sleep(Math.min(wait, 60_000));
         continue;
@@ -187,7 +201,7 @@ export class RateLimiter {
       if (this.isQuarantined()) {
         throw new Error(`Binance REST quarantine active for ${this.getQuarantineStatus().remainingMs}ms`);
       }
-      await this.reserveInternal(endpoint, weight);
+      await this.reserveInternal(endpoint, weight, priority);
       const response = await fetch(input, init);
       this.observeResponse(response);
       return response;
@@ -213,11 +227,15 @@ export class RateLimiter {
     if (!Number.isFinite(usedWeight) || usedWeight < 0) return;
     this.serverUsedWeight = usedWeight;
     this.serverUsedAt = Date.now();
-    if (usedWeight >= this.softWeightThreshold) {
-      this.softCooldownUntil = Math.max(this.softCooldownUntil, Date.now() + this.softCooldownMs);
-      console.warn(`⚠️ Binance IP weight high: ${usedWeight}/${this.safeWeightLimit}; cooldown ${this.softCooldownMs}ms`);
+    const now = Date.now();
+    const ratio = usedWeight / this.safeWeightLimit;
+    const cooldown = ratio >= 0.9 ? 20_000 : ratio >= 0.8 ? this.softCooldownMs : 0;
+    if (cooldown > 0) {
+      this.softCooldownUntil = Math.max(this.softCooldownUntil, now + cooldown);
+      console.warn(`⚠️ Binance IP weight high: ${usedWeight}/${this.safeWeightLimit}; cooldown ${cooldown}ms`);
     }
     if (usedWeight >= this.safeWeightLimit) {
+      this.emergencyUntil = Math.max(this.emergencyUntil, now + 60_000 + Math.floor(Math.random() * 5_000));
       console.warn(`🛑 Binance IP weight exceeded safe ceiling: ${usedWeight}/${this.safeWeightLimit}`);
     }
   }
